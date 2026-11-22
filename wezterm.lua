@@ -516,26 +516,63 @@ end
 -- Shift+Enter を改行にする。Windows の ConPTY は Shift+Enter を Enter と同じ CR に
 -- 変換してしまうので（kitty キープロトコルを有効にしても同じ）、前面の TUI が
 -- 改行として解釈する入力を代わりに送る。それ以外では通常の Enter。
--- 判定は前面プロセスのフルパスで行う。Codex は補助プロセス（node_repl.exe など）が
--- 前面に見えるが、いずれも OpenAI\Codex 配下にある。
+-- 判定は前面プロセスとその親をたどったフルパスで行う。TUI が起動した補助プロセス
+-- （Claude Code の MCP サーバーの bun.exe、Codex の node_repl.exe など）が前面に
+-- 見えることがあるため、前面プロセスの名前だけでは決めない。
+-- 一致は深さではなく表の順で優先する。node は Copilot CLI の実体であると同時に
+-- 他の TUI が起動する MCP サーバーにもなるので、最後の手段としてだけ使う。
 local NEWLINE_INPUT = {
   { "codex", "\x1b\r" }, -- Alt+Enter
   { "claude", "\\\r" }, -- "\" + Enter
   { "copilot", "\\\r" },
   { "node", "\\\r" }, -- Copilot CLI は node として見える
 }
-wezterm.on("shift-enter", function(window, pane)
-  local ok, path = pcall(function()
-    return pane:get_foreground_process_name()
-  end)
-  path = (ok and type(path) == "string") and path:lower() or ""
+local MAX_ANCESTORS = 8
+
+-- 前面プロセスから親へたどった実行ファイルのパス一覧（小文字）。WezTerm 自身に
+-- 達したらペインの外なので、そこで止める。
+local function ancestor_paths(info)
+  local paths, seen = {}, {}
+  for _ = 1, MAX_ANCESTORS do
+    if not info or seen[info.pid] then
+      break
+    end
+    seen[info.pid] = true
+    local path = (info.executable or ""):lower()
+    if path:find("wezterm", 1, true) then
+      break
+    end
+    table.insert(paths, path)
+    if not info.ppid or info.ppid == 0 then
+      break
+    end
+    info = wezterm.procinfo.get_info_for_pid(info.ppid)
+  end
+  return paths
+end
+
+local function newline_input_for(info)
+  local paths = ancestor_paths(info)
   for _, entry in ipairs(NEWLINE_INPUT) do
-    if path:find(entry[1], 1, true) then
-      pane:send_text(entry[2])
-      return
+    for _, path in ipairs(paths) do
+      if path:find(entry[1], 1, true) then
+        return entry[2]
+      end
     end
   end
-  window:perform_action(act.SendKey({ key = "Enter" }), pane)
+  return nil
+end
+
+wezterm.on("shift-enter", function(window, pane)
+  local ok, info = pcall(function()
+    return pane:get_foreground_process_info()
+  end)
+  local input = ok and newline_input_for(info) or nil
+  if input then
+    pane:send_text(input)
+  else
+    window:perform_action(act.SendKey({ key = "Enter" }), pane)
+  end
 end)
 
 local rename_tab = act.PromptInputLine({
