@@ -305,6 +305,119 @@ local function process_icon(name)
 end
 
 --------------------------------------------------------------------------------
+-- 呼んでいるペイン
+-- ベルが鳴ったペインを、そのペインを見るまで覚えておく。タブには鈴の印、右上には
+-- 件数を出し、Ctrl+q Enter で新しいものから順に移動する。「新しい出力」の印は
+-- 出力があるたびに付くので、作業中と入力待ちの区別が付かない。ベルは TUI や
+-- ダッシュボードが手を止めて見てほしいときにだけ鳴らすので、こちらを待ちの合図にする。
+--------------------------------------------------------------------------------
+
+-- wezterm.GLOBAL から読んだ入れ子の値は数値として比較できないので、JSON 文字列 1 本で
+-- 持つ。キーはペイン ID の文字列、値は鳴った順番。
+local function ringing_panes()
+  local json = wezterm.GLOBAL.ringing_json
+  return json and wezterm.json_parse(json) or {}
+end
+
+-- タブごとの件数も一緒に保存する。タブ描画のイベントに渡るペイン一覧は前面のタブの
+-- 分だけなので、裏のタブのペインが鳴っていてもそのタブに印を出せるよう、ここで数える
+local function save_ringing(ringing)
+  wezterm.GLOBAL.ringing_json = wezterm.json_encode(ringing)
+  local per_tab = {}
+  for _, mux_window in ipairs(wezterm.mux.all_windows()) do
+    for _, tab in ipairs(mux_window:tabs()) do
+      local n = 0
+      for _, p in ipairs(tab:panes()) do
+        if ringing[tostring(p:pane_id())] then
+          n = n + 1
+        end
+      end
+      if n > 0 then
+        per_tab[tostring(tab:tab_id())] = n
+      end
+    end
+  end
+  wezterm.GLOBAL.ringing_tabs_json = wezterm.json_encode(per_tab)
+end
+
+local function ringing_tab_count(tab_id)
+  local json = wezterm.GLOBAL.ringing_tabs_json
+  local per_tab = json and wezterm.json_parse(json) or {}
+  return per_tab[tostring(tab_id)] or 0
+end
+
+local function mark_ringing(pane_id)
+  local ringing = ringing_panes()
+  local last = 0
+  for _, seq in pairs(ringing) do
+    last = math.max(last, seq)
+  end
+  ringing[tostring(pane_id)] = last + 1
+  save_ringing(ringing)
+end
+
+-- 見たペインと閉じたペインを外し、残りの件数を返す
+local function settle_ringing(window)
+  local ringing = ringing_panes()
+  local live = {}
+  for _, mux_window in ipairs(wezterm.mux.all_windows()) do
+    for _, tab in ipairs(mux_window:tabs()) do
+      for _, p in ipairs(tab:panes()) do
+        live[tostring(p:pane_id())] = true
+      end
+    end
+  end
+  local seen = nil
+  if window:is_focused() then
+    local active = window:active_pane()
+    seen = active and tostring(active:pane_id())
+  end
+  local count = 0
+  for id in pairs(ringing) do
+    if not live[id] or id == seen then
+      ringing[id] = nil
+    else
+      count = count + 1
+    end
+  end
+  -- ペインが別のタブへ移っても追従するよう、変化が無くてもタブごとの件数は取り直す
+  save_ringing(ringing)
+  return count
+end
+
+-- 最後に鳴ったペインへ移動する。いまのペインは飛ばすので、続けて押すと次へ進む
+wezterm.on("goto-ringing", function(window, pane)
+  local current = tostring(pane:pane_id())
+  local target, target_seq = nil, -1
+  for id, seq in pairs(ringing_panes()) do
+    if id ~= current and seq > target_seq then
+      target, target_seq = id, seq
+    end
+  end
+  if not target then
+    window:toast_notification("WezTerm", "呼んでいるペインはありません", nil, 2000)
+    return
+  end
+  for _, mux_window in ipairs(wezterm.mux.all_windows()) do
+    for _, tab in ipairs(mux_window:tabs()) do
+      for _, p in ipairs(tab:panes()) do
+        if tostring(p:pane_id()) == target then
+          wezterm.mux.set_active_workspace(mux_window:get_workspace())
+          tab:set_zoomed(false)
+          tab:activate()
+          p:activate()
+          local gui = mux_window:gui_window()
+          if gui then
+            gui:focus()
+          end
+          return
+        end
+      end
+    end
+  end
+end)
+
+--------------------------------------------------------------------------------
 -- タブタイトル（VS Codeのように作業ディレクトリ名を出す）
 --------------------------------------------------------------------------------
 
@@ -346,13 +459,19 @@ wezterm.on("format-tab-title", function(tab, tabs, panes, cfg, hover, max_width)
     zoom = " " .. wezterm.nerdfonts.md_magnify
   end
 
-  -- 非アクティブタブに新しい出力があったら印を付ける
-  local unseen = ""
-  if not tab.is_active and pane.has_unseen_output then
-    unseen = " " .. wezterm.nerdfonts.md_circle_medium
+  -- ベルが鳴ってまだ見ていないペインがあれば鈴を出す（複数なら件数も）。
+  -- 無ければ、非アクティブタブに新しい出力があったときの印を付ける
+  local bells = ringing_tab_count(tab.tab_id)
+  local mark = ""
+  if bells == 1 then
+    mark = " " .. wezterm.nerdfonts.md_bell
+  elseif bells > 1 then
+    mark = string.format(" %s%d", wezterm.nerdfonts.md_bell, bells)
+  elseif not tab.is_active and pane.has_unseen_output then
+    mark = " " .. wezterm.nerdfonts.md_circle_medium
   end
 
-  local text = string.format(" %d %s %s%s%s ", tab.tab_index + 1, process_icon(proc), title, zoom, unseen)
+  local text = string.format(" %d %s %s%s%s ", tab.tab_index + 1, process_icon(proc), title, zoom, mark)
 
   if tab.is_active then
     return {
@@ -363,7 +482,9 @@ wezterm.on("format-tab-title", function(tab, tabs, panes, cfg, hover, max_width)
   end
 
   local fg = hover and C.subtext0 or C.overlay0
-  if #unseen > 0 then
+  if bells > 0 then
+    fg = C.yellow
+  elseif #mark > 0 then
     fg = C.peach
   end
   return {
@@ -651,6 +772,7 @@ config.keys = {
   -- タブ
   { key = "c", mods = "LEADER", action = act.SpawnTab("CurrentPaneDomain") },
   { key = "Tab", mods = "LEADER", action = act.ActivateLastTab },
+  { key = "Enter", mods = "LEADER", action = act.EmitEvent("goto-ringing") },
   { key = "n", mods = "LEADER", action = act.ActivateTabRelative(1) },
   { key = "p", mods = "LEADER", action = act.ActivateTabRelative(-1) },
   { key = ",", mods = "LEADER", action = rename_tab },
@@ -1137,6 +1259,7 @@ local PALETTE_GROUPS = {
       { "次のタブ", "next tab", act.ActivateTabRelative(1), "Ctrl+Tab" },
       { "前のタブ", "prev tab", act.ActivateTabRelative(-1), "Ctrl+Shift+Tab" },
       { "直前のタブに戻る", "last tab", act.ActivateLastTab, "Ctrl+q Tab" },
+      { "ベルが鳴ったペインへ移動（新しい順）", "bell ringing", act.EmitEvent("goto-ringing"), "Ctrl+q Enter" },
       { "左へ移動", "move tab left", act.MoveTabRelative(-1), "Ctrl+Shift+PageUp" },
       { "右へ移動", "move tab right", act.MoveTabRelative(1), "Ctrl+Shift+PageDown" },
       { "閉じる", "close tab", act.CloseCurrentTab({ confirm = true }), "Ctrl+Shift+W" },
@@ -1298,8 +1421,8 @@ wezterm.on("open-uri", function(window, pane, uri)
 end)
 
 --------------------------------------------------------------------------------
--- 完了通知: ベル（ビルドやテストの終了など）が鳴ったら
--- そのペインがフォーカス外のときだけ OS の通知を出す
+-- 完了通知: ベル（ビルドやテストの終了など）が鳴ったら、そのペインがフォーカス外の
+-- ときだけ OS の通知を出し、見るまで残る印をペインに付ける
 --------------------------------------------------------------------------------
 
 wezterm.on("bell", function(window, pane)
@@ -1307,6 +1430,7 @@ wezterm.on("bell", function(window, pane)
   if active and active:pane_id() == pane:pane_id() and window:is_focused() then
     return
   end
+  mark_ringing(pane:pane_id())
   -- 連続して鳴るベル（TUI のエラー音など）で通知が連打されないよう、ペインごとに間を空ける
   local key = "bell_" .. tostring(pane:pane_id())
   local now = os.time()
@@ -1354,6 +1478,15 @@ wezterm.on("update-right-status", function(window, pane)
         break
       end
     end
+  end
+
+  -- ベルが鳴ってまだ見ていないペインの数。見たもの・閉じたものはここで外す
+  local ringing = settle_ringing(window)
+  if ringing > 0 then
+    table.insert(segments, {
+      text = string.format(" %s 呼び出し %d ", wezterm.nerdfonts.md_bell, ringing),
+      fg = C.crust, bg = C.yellow, bold = true,
+    })
   end
 
   -- workspace が複数あるときは、default にいても現在地と総数を出す（例: main (1/3)）
