@@ -1446,7 +1446,7 @@ wezterm.on("bell", function(window, pane)
 end)
 
 --------------------------------------------------------------------------------
--- ステータス表示（右側。通常はヘルプ案内のみ、モード中は状態を色付きで出す）
+-- ステータス表示（右側。普段は空で、Leader・ズーム・呼び出し・workspace など状態があるときだけ色付きで出す）
 --------------------------------------------------------------------------------
 
 wezterm.on("update-right-status", function(window, pane)
@@ -1507,7 +1507,6 @@ wezterm.on("update-right-status", function(window, pane)
   end
 
   -- 作業ディレクトリはタブ名に、時刻は OS のタスクバーにあるので出さない
-  table.insert(segments, { text = " Ctrl+Shift+H: ヘルプ ", fg = C.subtext0, bg = C.crust })
 
   local out = {}
   for _, seg in ipairs(segments) do
